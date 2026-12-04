@@ -354,6 +354,12 @@ class App {
   }
 
   bindGlobal() {
+    // Ctrl + molette / pincement du pavé tactile hors du document : pas de zoom de toute l'interface.
+    window.addEventListener('wheel', (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.defaultPrevented) return;
+      e.preventDefault();
+      if (this.active && !this.active.scroller.contains(e.target) && this.active.el.contains(e.target)) this.active.onWheelZoom(e);
+    }, { passive: false });
     document.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
     document.addEventListener('drop', (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); this.dropFiles(e); } });
     document.addEventListener('folio:settings', (e) => this.openSettings(e.detail));

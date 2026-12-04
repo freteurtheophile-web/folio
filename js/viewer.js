@@ -8,6 +8,13 @@ import { Annotator } from './annot.js';
 import { extractFolioData } from './save.js';
 
 const GAP = 14;
+// Prochaine image (ou au plus tard 50 ms, si l'onglet est en arrière-plan).
+function nextFrame(fn) {
+  let done = false;
+  const run = () => { if (done) return; done = true; cancelAnimationFrame(raf); clearTimeout(to); fn(); };
+  const raf = requestAnimationFrame(run), to = setTimeout(run, 50);
+  return { cancel: () => { done = true; cancelAnimationFrame(raf); clearTimeout(to); }, flush: run };
+}
 const MAX_PIXELS = 16_000_000;
 
 export class DocView {
@@ -140,15 +147,20 @@ export class DocView {
     if (!getSettings().sidebar || innerWidth < 760) this.sidebar.classList.add('hidden');
 
     this.scroller.addEventListener('scroll', () => this.onScroll(), { passive: true });
-    this.scroller.addEventListener('wheel', (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        this.zoomAt(this.zoom * Math.exp(-e.deltaY * 0.0022), e.clientX, e.clientY);
-      }
-    }, { passive: false });
+    this.scroller.addEventListener('wheel', (e) => { if (e.ctrlKey || e.metaKey) this.onWheelZoom(e); }, { passive: false });
     this.setupPinch();
+    // Doigt dans les marges / entre les pages : défilement géré par Folio (comme sur les pages).
+    this.scroller.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch' && !this.pinching && !this._tsel && !e.target.closest('.page, a, button, input')) this.startTextSel(e, { panOnly: true });
+    });
     document.addEventListener('selectionchange', this._sel = () => this.onSelectionChange());
     this.scroller.addEventListener('pointerup', () => setTimeout(() => this.onSelectionChange(true), 10));
+    // Sélection à la souris : comme le lecteur PDF de Firefox, une zone invisible suit la
+    // sélection pour qu'elle ne « saute » pas quand on glisse dans un blanc de la page.
+    this.pagesEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button === 0) e.target.closest('.textLayer')?.classList.add('selecting');
+    });
+    document.addEventListener('pointerup', this._selUp = () => this.resetSelecting());
   }
 
   buildStatus() {
@@ -508,7 +520,7 @@ export class DocView {
       pg.textRot = trot;
       pg.textLayer.innerHTML = '';
       const tl = new pdfjs.TextLayer({ textContentSource: page.streamTextContent({ includeMarkedContent: true }), container: pg.textLayer, viewport: vp });
-      pg.textReady = tl.render().then(() => pg.textLayer.append(el('div', { class: 'endOfContent' }))).catch(() => {});
+      pg.textReady = tl.render().then(() => { pg.endDiv = el('div', { class: 'endOfContent' }); pg.textLayer.append(pg.endDiv); }).catch(() => {});
       this.renderLinks(i, page, vp);
     } else this.renderLinks(i, page, vp);
     return pg.renderP;
@@ -605,7 +617,13 @@ export class DocView {
     let lo = 0, hi = this.count - 1;
     while (lo < hi) { const m = (lo + hi + 1) >> 1; if (this.pages[m].div.offsetTop <= mid) lo = m; else hi = m - 1; }
     this.setCurrent(lo);
-    this.hideSelPop();
+    // Le menu de sélection disparaît pendant le défilement et revient à sa place après.
+    if (this.selPop) { this.hideSelPop(); this._popBack = true; }
+    clearTimeout(this._popT);
+    if (this._popBack) this._popT = setTimeout(() => {
+      this._popBack = false;
+      if (!this._tsel && !this.pinching && !document.getSelection()?.isCollapsed) this.onSelectionChange(true);
+    }, 300);
   }
 
   setZoom(z, anchor) {
@@ -613,21 +631,52 @@ export class DocView {
     this.zoomAt(z, anchor?.x ?? r.left + r.width / 2, anchor?.y ?? r.top + r.height / 2);
   }
 
-  zoomAt(z, cx, cy) {
+  // Point d'ancrage : la page sous (x, y) et la position relative dans cette page.
+  // (Les marges et l'espace entre les pages ne grandissent pas avec le zoom : un ancrage
+  // sur la page reste exact, même loin dans le document.)
+  anchorAt(x, y) {
+    let best = null, bd = Infinity;
+    for (const pg of this.pages) {
+      const r = pg.div.getBoundingClientRect();
+      if (r.bottom < y - 2000 || r.top > y + 2000) continue;
+      const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+      const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
+      const d = dy * 4 + dx;
+      if (d < bd) { bd = d; best = { i: pg.i, fx: (x - r.left) / r.width, fy: (y - r.top) / r.height }; }
+      if (d === 0) break;
+    }
+    return best || { i: this.current, fx: 0.5, fy: 0 };
+  }
+
+  zoomAt(z, cx, cy) { this.zoomTo(z, this.anchorAt(cx, cy), cx, cy); }
+
+  zoomTo(z, anchor, sx, sy) {
     z = Math.max(0.2, Math.min(6, z));
-    if (Math.abs(z - this.zoom) < 1e-3) return;
-    const r = this.scroller.getBoundingClientRect();
-    const ax = cx - r.left, ay = cy - r.top;
-    const ox = this.scroller.scrollLeft + ax, oy = this.scroller.scrollTop + ay;
-    const k = z / this.zoom;
-    this.zoom = z;
-    for (let i = 0; i < this.count; i++) this.layoutPage(i);
-    this.scroller.scrollLeft = ox * k - ax;
-    this.scroller.scrollTop = oy * k - ay;
-    this.zoomLabel.textContent = Math.round(z * 100) + ' %';
-    clearTimeout(this._rr);
-    this._rr = setTimeout(() => { for (const pg of this.pages) if (pg.visible) this.renderPage(pg.i); this.annotator?.refreshObjects(); }, 160);
-    this.annotator?.refreshObjects();
+    if (Math.abs(z - this.zoom) > 1e-4) {
+      this.zoom = z;
+      for (let i = 0; i < this.count; i++) this.layoutPage(i);
+      this.zoomLabel.textContent = Math.round(z * 100) + ' %';
+      clearTimeout(this._rr);
+      this._rr = setTimeout(() => { for (const pg of this.pages) if (pg.visible) this.renderPage(pg.i); this.annotator?.refreshObjects(); }, 160);
+      this.annotator?.refreshObjects();
+      if (this.selPop) { this.hideSelPop(); this._popBack = true; }
+    }
+    const pg = this.pages[anchor.i];
+    if (!pg) return;
+    const r = pg.div.getBoundingClientRect();
+    this.scroller.scrollLeft += r.left + anchor.fx * r.width - sx;
+    this.scroller.scrollTop += r.top + anchor.fy * r.height - sy;
+  }
+
+  // Molette (Ctrl) et pavé tactile (pincer) : un seul zoom par image, vitesse normalisée.
+  onWheelZoom(e) {
+    e.preventDefault();
+    let dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.scroller.clientHeight : 1);
+    dy = Math.max(-120, Math.min(120, dy));
+    this._wz = (this._wz ?? this.zoom) * Math.exp(-dy * 0.0025);
+    this._wpt = [e.clientX, e.clientY];
+    const apply = () => { this._wraf = null; const z = this._wz; this._wz = null; if (z) this.zoomAt(z, ...this._wpt); };
+    this._wraf ||= nextFrame(apply);
   }
 
   fitWidth(initial = false) {
@@ -662,31 +711,45 @@ export class DocView {
     this.relayout();
   }
 
-  // Pincer pour zoomer (écran tactile).
+  // Pincer pour zoomer (écran tactile) : le point entre les deux doigts reste sous les
+  // doigts (zoom + déplacement), un rendu par image, sans conflit avec la sélection.
   setupPinch() {
     const pts = new Map();
-    let start = null;
-    this.scroller.addEventListener('pointerdown', (e) => {
+    let g = null;
+    const sc = this.scroller;
+    const pair = () => { const [a, b] = [...pts.values()]; return { d: Math.max(10, Math.hypot(a.x - b.x, a.y - b.y)), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+    const apply = () => {
+      this._praf = null;
+      if (!g || pts.size < 2) return;
+      const p = pair();
+      this.zoomTo(g.z0 * p.d / g.d0, g.anchor, p.x, p.y);
+    };
+    sc.addEventListener('pointerdown', (e) => {
       if (e.pointerType !== 'touch') return;
       pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pts.size === 2) {
-        const [a, b] = [...pts.values()];
-        start = { d: Math.hypot(a.x - b.x, a.y - b.y), z: this.zoom };
+        const p = pair();
         this.pinching = true;
+        this._tsel?.cancel();
+        this.annotator?.cancelTouch?.();
+        this.hideSelPop();
+        g = { d0: p.d, z0: this.zoom, anchor: this.anchorAt(p.x, p.y) };
       }
-    });
-    this.scroller.addEventListener('pointermove', (e) => {
+    }, true);
+    sc.addEventListener('pointermove', (e) => {
       if (!pts.has(e.pointerId)) return;
       pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pts.size === 2 && start) {
-        const [a, b] = [...pts.values()];
-        const d = Math.hypot(a.x - b.x, a.y - b.y);
-        this.zoomAt(start.z * d / start.d, (a.x + b.x) / 2, (a.y + b.y) / 2);
-      }
-    });
-    const end = (e) => { pts.delete(e.pointerId); if (pts.size < 2) { start = null; setTimeout(() => (this.pinching = false), 50); } };
-    this.scroller.addEventListener('pointerup', end);
-    this.scroller.addEventListener('pointercancel', end);
+      if (g && pts.size >= 2) this._praf ||= nextFrame(apply);
+    }, true);
+    const end = (e) => {
+      if (pts.size >= 2 && g && this._praf) this._praf.flush(); // dernière position avant de lever le doigt
+      if (!pts.delete(e.pointerId)) return;
+      if (pts.size < 2 && g) g = null;
+      if (!pts.size) setTimeout(() => { if (!pts.size) this.pinching = false; }, 60);
+    };
+    sc.addEventListener('pointerup', end, true);
+    sc.addEventListener('pointercancel', end, true);
+    window.addEventListener('blur', () => { pts.clear(); g = null; this.pinching = false; });
   }
 
   // --- Sélection de texte au doigt / au stylet ---------------------------------
@@ -698,37 +761,69 @@ export class DocView {
     return c && c.node?.nodeType === 3 && c.node.parentElement?.closest('.textLayer') && this.pagesEl.contains(c.node) ? c : null;
   }
 
-  wordAt(c) {
-    const t = c.node.data, isW = (ch) => /[\p{L}\p{N}'’\-]/u.test(ch);
-    let a = c.off, b = c.off;
-    if (!isW(t[a] || '') && a > 0 && isW(t[a - 1])) a = b = a - 1;
-    if (!isW(t[a] || '')) return null;
-    while (a > 0 && isW(t[a - 1])) a--;
-    while (b < t.length && isW(t[b])) b++;
-    return { node: c.node, a, b };
+  // Zone de texte voisine sur la même ligne, collée (mot coupé en deux dans le PDF).
+  textNeighbor(node, dir) {
+    const tl = node.parentElement?.closest('.textLayer');
+    if (!tl) return null;
+    const w = document.createTreeWalker(tl, NodeFilter.SHOW_TEXT);
+    w.currentNode = node;
+    const n = dir < 0 ? w.previousNode() : w.nextNode();
+    if (!n || !n.data.length) return null;
+    const rect = (tn, i) => { const r = document.createRange(); r.setStart(tn, i); r.setEnd(tn, i + 1); return r.getBoundingClientRect(); };
+    const [l, rr] = dir < 0 ? [n, node] : [node, n];
+    const r1 = rect(l, l.data.length - 1), r2 = rect(rr, 0);
+    const h = Math.max(r1.height, r2.height, 1);
+    return Math.abs(r1.top - r2.top) < h * 0.5 && r2.left - r1.right < h * 0.3 && r2.left - r1.right > -h * 0.6 ? n : null;
   }
 
-  startTextSel(e) {
+  wordAt(c) {
+    const isW = (ch) => /[\p{L}\p{N}'’\-]/u.test(ch || '');
+    const t = c.node.data;
+    let a = c.off, b = c.off;
+    if (!isW(t[a]) && a > 0 && isW(t[a - 1])) a = b = a - 1;
+    if (!isW(t[a])) return null;
+    while (a > 0 && isW(t[a - 1])) a--;
+    while (b < t.length && isW(t[b])) b++;
+    let an = c.node, bn = c.node;
+    for (let k = 0; k < 4 && a === 0; k++) {
+      const p = this.textNeighbor(an, -1);
+      if (!p || !isW(p.data[p.data.length - 1])) break;
+      let i = p.data.length; while (i > 0 && isW(p.data[i - 1])) i--;
+      an = p; a = i;
+    }
+    for (let k = 0; k < 4 && b === bn.data.length; k++) {
+      const n = this.textNeighbor(bn, 1);
+      if (!n || !isW(n.data[0])) break;
+      let i = 0; while (i < n.data.length && isW(n.data[i])) i++;
+      bn = n; b = i;
+    }
+    return { an, a, bn, b };
+  }
+
+  startTextSel(e, opts = {}) {
     const sel = document.getSelection(), sc = this.scroller;
     if (this._tsel) { this._tsel.cancel(); return; } // deuxième doigt : on laisse le zoom au pincement
+    if (this.pinching) return;
     const pen = e.pointerType === 'pen';
-    const st = { id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, mode: 'wait', anchor: null, word: null, vx: 0, vy: 0, t: performance.now() };
+    const st = { id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, mode: 'wait', moved: false, anchor: null, word: null, vx: 0, vy: 0, t: performance.now() };
     this._tsel = st;
     this.hideSelPop();
     try { e.target.setPointerCapture(e.pointerId); } catch {}
     e.preventDefault();
 
-    if (pen) {
+    if (pen && !opts.panOnly) {
       st.anchor = this.caretAt(e.clientX, e.clientY);
       st.mode = st.anchor ? 'drag' : 'pan';
       sel.removeAllRanges();
+    } else if (opts.panOnly) {
+      st.mode = 'pan';
     } else {
       st.timer = setTimeout(() => {
         if (st.mode !== 'wait') return;
         const c = this.caretAt(st.x0, st.y0), w = c && this.wordAt(c);
         if (!w) { st.mode = 'pan'; return; }
         st.mode = 'word'; st.word = w;
-        sel.setBaseAndExtent(w.node, w.a, w.node, w.b);
+        sel.setBaseAndExtent(w.an, w.a, w.bn, w.b);
         if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(12);
       }, 450);
     }
@@ -742,26 +837,27 @@ export class DocView {
       if (this.pinching) { st.cancel(); return; }
       const dx = ev.clientX - st.x, dy = ev.clientY - st.y, now = performance.now(), dt = Math.max(1, now - st.t);
       st.x = ev.clientX; st.y = ev.clientY; st.t = now;
-      if (st.mode === 'wait' && Math.hypot(st.x - st.x0, st.y - st.y0) > 10) { st.mode = 'pan'; clearTimeout(st.timer); }
+      if (Math.hypot(st.x - st.x0, st.y - st.y0) > 10) st.moved = true;
+      if (st.mode === 'wait' && st.moved) { st.mode = 'pan'; clearTimeout(st.timer); }
       if (st.mode === 'pan') {
         sc.scrollLeft -= dx; sc.scrollTop -= dy;
         st.vx = 0.8 * (dx / dt) + 0.2 * st.vx; st.vy = 0.8 * (dy / dt) + 0.2 * st.vy;
       } else if (st.mode === 'drag' || st.mode === 'word') {
         const f = this.caretAt(ev.clientX, ev.clientY);
         if (f) {
+          const wf = this.wordAt(f);
           if (st.mode === 'drag') {
             // Au stylet, la sélection s'aligne sur des mots entiers.
             const fwd = !before(f.node, f.off, st.anchor.node, st.anchor.off);
-            const wa = this.wordAt(st.anchor), wf = this.wordAt(f);
-            const a = wa ? { node: wa.node, off: fwd ? wa.a : wa.b } : st.anchor;
-            const b = wf ? { node: wf.node, off: fwd ? wf.b : wf.a } : f;
-            sel.setBaseAndExtent(a.node, a.off, b.node, b.off);
-          }
-          else {
-            const w = st.word, wf = this.wordAt(f);
-            if (before(f.node, f.off, w.node, w.a)) sel.setBaseAndExtent(w.node, w.b, f.node, wf ? wf.a : f.off);
-            else if (before(w.node, w.b, f.node, f.off)) sel.setBaseAndExtent(w.node, w.a, f.node, wf ? wf.b : f.off);
-            else sel.setBaseAndExtent(w.node, w.a, w.node, w.b);
+            const wa = this.wordAt(st.anchor);
+            const a = wa ? (fwd ? [wa.an, wa.a] : [wa.bn, wa.b]) : [st.anchor.node, st.anchor.off];
+            const b = wf ? (fwd ? [wf.bn, wf.b] : [wf.an, wf.a]) : [f.node, f.off];
+            sel.setBaseAndExtent(a[0], a[1], b[0], b[1]);
+          } else {
+            const w = st.word;
+            if (before(f.node, f.off, w.an, w.a)) sel.setBaseAndExtent(w.bn, w.b, ...(wf ? [wf.an, wf.a] : [f.node, f.off]));
+            else if (before(w.bn, w.b, f.node, f.off)) sel.setBaseAndExtent(w.an, w.a, ...(wf ? [wf.bn, wf.b] : [f.node, f.off]));
+            else sel.setBaseAndExtent(w.an, w.a, w.bn, w.b);
           }
         }
         // Défilement automatique près des bords.
@@ -780,12 +876,12 @@ export class DocView {
       const mode = st.mode;
       finish();
       if (mode === 'drag' || mode === 'word') { setTimeout(() => this.onSelectionChange(true), 0); return; }
-      if (mode === 'wait') { sel.removeAllRanges(); this.hideSelPop(); return; } // simple toucher
+      if (mode === 'wait' || (mode === 'pan' && !st.moved && opts.panOnly)) { sel.removeAllRanges(); this.hideSelPop(); return; } // simple toucher
       if (mode === 'pan' && Math.hypot(st.vx, st.vy) > 0.2 && performance.now() - st.t < 80) {
         // Inertie du défilement.
         let vx = st.vx * 16, vy = st.vy * 16;
         const step = () => {
-          if (this._tsel || Math.hypot(vx, vy) < 0.5) return;
+          if (this._tsel || this.pinching || Math.hypot(vx, vy) < 0.5) return;
           sc.scrollLeft -= vx; sc.scrollTop -= vy; vx *= 0.95; vy *= 0.95;
           requestAnimationFrame(step);
         };
@@ -796,12 +892,43 @@ export class DocView {
   }
 
   // --- Sélection de texte --------------------------------------------------
+  // Zone invisible qui suit la sélection (méthode du lecteur pdf.js) : évite les sauts.
+  resetSelecting() {
+    for (const pg of this.pages) {
+      if (pg.endDiv && pg.endDiv.parentNode !== pg.textLayer) pg.textLayer.append(pg.endDiv);
+      if (pg.endDiv) { pg.endDiv.style.width = ''; pg.endDiv.style.height = ''; }
+      pg.textLayer.classList.remove('selecting');
+    }
+    this._prevRange = null;
+  }
+
+  syncSelecting(sel) {
+    if (!sel.rangeCount) { this.resetSelecting(); return; }
+    const range = sel.getRangeAt(0);
+    for (const pg of this.pages) {
+      if (!pg.endDiv) continue;
+      if (range.intersectsNode(pg.textLayer)) pg.textLayer.classList.add('selecting');
+      else if (pg.textLayer.classList.contains('selecting')) { pg.textLayer.append(pg.endDiv); pg.textLayer.classList.remove('selecting'); }
+    }
+    const prev = this._prevRange;
+    const modifyStart = prev && (range.compareBoundaryPoints(Range.END_TO_END, prev) === 0 || range.compareBoundaryPoints(Range.START_TO_END, prev) === 0);
+    let anchor = modifyStart ? range.startContainer : range.endContainer;
+    if (anchor.nodeType === 3) anchor = anchor.parentNode;
+    const tl = anchor.parentElement?.closest('.textLayer');
+    const pg = tl && this.pages.find(p => p.textLayer === tl);
+    if (pg?.endDiv && anchor !== pg.endDiv && anchor.parentElement && !anchor.classList?.contains('textLayer')) {
+      pg.endDiv.style.width = tl.style.width; pg.endDiv.style.height = tl.style.height;
+      anchor.parentElement.insertBefore(pg.endDiv, modifyStart ? anchor : anchor.nextSibling);
+    }
+    this._prevRange = range.cloneRange();
+  }
+
   onSelectionChange(fromUp = false) {
     const sel = document.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount) { if (!fromUp) this.hideSelPop(); return; }
+    if (!sel || sel.isCollapsed || !sel.rangeCount) { if (!fromUp) { this.hideSelPop(); this._prevRange = null; } return; }
     const range = sel.getRangeAt(0);
     if (!this.pagesEl.contains(range.commonAncestorContainer)) return;
-    if (!fromUp) return; // on attend la fin de la sélection
+    if (!fromUp) { if (this.pagesEl.querySelector('.textLayer.selecting')) this.syncSelecting(sel); return; } // on attend la fin de la sélection
     const text = sel.toString().trim();
     if (!text) return;
     const rects = [...range.getClientRects()].filter(r => r.width > 1 && r.height > 1);
@@ -823,17 +950,18 @@ export class DocView {
       el('span', { class: 'sep' }),
       btn('copy', 'Copier', () => { navigator.clipboard.writeText(text); toast('Texte copié'); this.clearSel(); }),
       btn('translate', 'Traduire', () => { app.lookup.translate(this, text); }),
-      btn('book', 'Définition', () => { app.lookup.define(this, text); }),
-      btn('roots', 'Étymologie', () => { app.lookup.etymology(this, text); }),
+      btn('book', 'Définition et étymologie', () => { app.lookup.define(this, text); }),
       btn('speak', 'Lire à voix haute', () => app.lookup.speak(text)),
       btn('sparkle', 'Expliquer (IA)', () => app.lookup.explain(this, text)),
       btn('search', 'Rechercher dans le document', () => { this.showSide('search'); this.searchInput.value = text; this.searchInput.dispatchEvent(new Event('input')); }));
     pop.querySelectorAll('button').forEach(b => b.addEventListener('mousedown', (e) => e.preventDefault()));
     document.body.append(pop);
     const last = rects[rects.length - 1], first = rects[0];
-    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    const pw = pop.offsetWidth, ph = pop.offsetHeight, sr = this.scroller.getBoundingClientRect();
+    // Au-dessus de la sélection, sinon en dessous, toujours dans la zone du document.
     let top = first.top - ph - 8;
-    if (top < 60) top = last.bottom + 8;
+    if (top < sr.top + 4) top = last.bottom + 8;
+    if (top + ph > sr.bottom - 4) top = Math.max(sr.top + 4, Math.min(first.top - ph - 8, sr.bottom - ph - 4));
     pop.style.left = Math.max(8, Math.min(innerWidth - pw - 8, first.left)) + 'px';
     pop.style.top = top + 'px';
     this.selPop = pop;
@@ -862,6 +990,7 @@ export class DocView {
 
   destroy() {
     document.removeEventListener('selectionchange', this._sel);
+    document.removeEventListener('pointerup', this._selUp);
     this.hideSelPop();
     this.io?.disconnect();
     this.thumbObs?.disconnect();

@@ -280,6 +280,7 @@ export class Annotator {
   onDown(e) {
     const pg = this.pageAt(e.target);
     this.lastDownType = e.pointerType;
+    if (e.pointerType === 'touch' && this.view.pinching) return; // deuxième doigt : zoom au pincement
     if (e.pointerType === 'pen') this.lastPenAt = Date.now();
     if (!pg) return;
 
@@ -354,7 +355,19 @@ export class Annotator {
 
   touchCount() { return this._touches?.size || 0; }
 
+  // Un deuxième doigt arrive (pincement) : on abandonne le trait commencé au doigt.
+  cancelTouch() {
+    const a = this.act;
+    if (!a || this.lastDownType !== 'touch') return;
+    try { a.pg.live.releasePointerCapture?.(a.id); } catch {}
+    this.act = null;
+    const pg = a.pg, ctx = pg?.live?.getContext('2d');
+    if (ctx) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, pg.live.width, pg.live.height); }
+  }
+
   startPan(e) {
+    // Au doigt : défilement avec inertie, partagé avec la vue (et compatible avec le pincement).
+    if (e.pointerType === 'touch') { this.view.startTextSel(e, { panOnly: true }); return; }
     const sc = this.view.scroller;
     this._touches ??= new Map();
     this._touches.set(e.pointerId, true);

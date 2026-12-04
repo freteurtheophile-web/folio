@@ -1,9 +1,9 @@
 // Service worker : met l'application en cache pour fonctionner hors ligne.
-const CACHE = 'folio-v5';
+const CACHE = 'folio-v6';
 const CORE = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/ui.js', 'js/store.js', 'js/pdf.js', 'js/viewer.js', 'js/annot.js', 'js/ink.js',
-  'js/save.js', 'js/pages.js', 'js/tools.js', 'js/zip.js', 'js/sign.js', 'js/lookup.js', 'js/study.js',
+  'js/save.js', 'js/pages.js', 'js/tools.js', 'js/zip.js', 'js/sign.js', 'js/lookup.js', 'js/dict.js', 'js/study.js',
   'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'vendor/pdf-lib.min.js',
   'icons/logo.svg', 'icons/icon-192.png', 'icons/icon-512.png',
 ];

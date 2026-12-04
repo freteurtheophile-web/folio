@@ -44,6 +44,7 @@ export function openTool(app, id, preset) {
   const optsHost = el('div', { class: 'tool-opts-form' });
   const results = el('div', { class: 'results' });
   let getOpts = () => ({});
+  let optsReady = Promise.resolve();
 
   const renderList = () => {
     list.innerHTML = '';
@@ -54,11 +55,12 @@ export function openTool(app, id, preset) {
       t.multi ? btn('chevr', 'Descendre', () => { if (k < files.length - 1) { [files[k + 1], files[k]] = [files[k], files[k + 1]]; renderList(); } }, 'tiny down') : null,
       btn('close', 'Retirer', () => { files.splice(k, 1); renderList(); refreshOpts(); }, 'tiny'))));
   };
-  const refreshOpts = async () => {
+  // Les options peuvent dépendre du fichier (nombre de pages…) : « Lancer » attend qu'elles soient prêtes.
+  const refreshOpts = () => (optsReady = (async () => {
     optsHost.innerHTML = '';
     const r = await (OPTIONS[id]?.(optsHost, files) ?? null);
     getOpts = r || (() => ({}));
-  };
+  })());
   const addFiles = (fs) => {
     const accept = t.accept || 'application/pdf';
     fs = fs.filter(f => accept === 'image/*' ? f.type.startsWith('image/') : (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)));
@@ -76,6 +78,7 @@ export function openTool(app, id, preset) {
     if (id === 'compare' && files.length !== 2) { toast('Choisissez exactement deux PDF.', 'error'); return false; }
     const b = busy('Traitement…');
     try {
+      await optsReady;
       const out = await RUN[id](files, getOpts(), (m) => b.set(m), app);
       b.done();
       if (out) showResults(out);

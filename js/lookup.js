@@ -3,6 +3,7 @@
 // Seul le texte sélectionné est envoyé au service choisi, à la demande.
 import { el, icon, btn, toast } from './ui.js';
 import { getSettings, setSetting } from './store.js';
+import { cleanQuery, lookupFr, englishEtymology, restore, ROOT_LANG_FR } from './dict.js';
 
 export const LANGS = [
   ['fr', 'Français'], ['en', 'Anglais'], ['es', 'Espagnol'], ['de', 'Allemand'], ['it', 'Italien'],
@@ -98,45 +99,6 @@ function md(text) {
     .replace(/\n{2,}/g, '<br><br>').replace(/\n/g, '<br>');
 }
 
-// --- Wiktionnaire --------------------------------------------------------------------
-async function wiktionary(word, lang) {
-  const tryOne = async (w) => {
-    const r = await fetch(`https://${lang}.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&origin=*&titles=` + encodeURIComponent(w));
-    const j = await r.json();
-    const page = Object.values(j.query?.pages || {})[0];
-    return page && !('missing' in page) ? page : null;
-  };
-  return (await tryOne(word)) || (word !== word.toLowerCase() ? await tryOne(word.toLowerCase()) : null);
-}
-
-function parseWiktionary(extract, lang) {
-  // Sections « == Langue == » puis « === Rubrique === ».
-  const langName = lang === 'fr' ? 'Français' : 'English';
-  const blocks = extract.split(/\n== /);
-  let block = blocks.find(b => b.startsWith(langName + ' ==')) || blocks[1] || blocks[0];
-  const out = { etym: '', etyms: [], senses: [], synonyms: [] };
-  const secs = block.split(/\n=== /).slice(1);
-  for (const s of secs) {
-    const [head, ...rest] = s.split('\n');
-    const title = head.replace(/=+\s*$/, '').trim();
-    // On s'arrête aux sous-rubriques (« ==== Dérivés ==== », traductions…).
-    const stop = rest.findIndex(l => l.trim().startsWith('=='));
-    const lines = (stop >= 0 ? rest.slice(0, stop) : rest).map(l => l.trim()).filter(Boolean)
-      .filter(l => !/figure dans les recueils|^\(Date à préciser\)$/.test(l));
-    if (/^(Étymologie|Etymology)/i.test(title)) {
-      // Plusieurs étymologies possibles (homonymes : « Etymology 1 », « Etymology 2 »…).
-      if (lines.length) out.etyms.push(lines.join(' '));
-      out.etym = out.etyms.join(' ');
-    }
-    else if (/^(Nom|Verbe|Adjectif|Adverbe|Pronom|Préposition|Conjonction|Interjection|Locution|Noun|Verb|Adjective|Adverb|Pronoun|Préfixe|Suffixe)/i.test(title)) {
-      const [pron, ...defs] = lines;
-      const items = defs.filter(l => !/ — \(/.test(l) && l.length < 600).slice(0, 8);
-      out.senses.push({ title, pron, items });
-    } else if (/^(Synonymes|Synonyms)/i.test(title)) out.synonyms = lines.slice(0, 12);
-  }
-  return out;
-}
-
 // --- API publique ----------------------------------------------------------------------
 export const lookup = {
   async translate(view, text) {
@@ -181,84 +143,138 @@ export const lookup = {
     this.translate(view, t.trim());
   },
 
-  async define(view, raw) {
+  // Volet unique : définitions + étymologie (+ famille de mots, racines).
+  async define(view, raw, opts = {}) {
     view.hideSelPop?.();
-    const word = raw.trim().split(/\s+/).slice(0, 4).join(' ').replace(/^[^\p{L}]+|[^\p{L}'’-]+$/gu, '');
-    const b = panel(view, 'Dictionnaire', 'book');
+    const b = panel(view, 'Définition et étymologie', 'book');
     const s = getSettings();
-    const lang = el('select', { class: 'input', onchange: () => { setSetting('dictLang', lang.value); run(); } },
-      [['fr', 'Wiktionnaire français'], ['en', 'Wiktionary (anglais)']].map(([v, l]) => { const o = el('option', {}, l); o.value = v; o.selected = v === s.dictLang; return o; }));
-    const q = el('input', { class: 'input', value: word, onkeydown: (e) => e.key === 'Enter' && run() });
-    const res = el('div', { class: 'rp-result' });
+    const lang = el('select', { class: 'input', title: 'Langue du mot', onchange: () => { setSetting('dictLang', lang.value); run(); } },
+      [['fr', 'Mot français'], ['en', 'Mot anglais']].map(([v, l]) => { const o = el('option', {}, l); o.value = v; o.selected = v === (s.dictLang === 'en' ? 'en' : 'fr'); return o; }));
+    const q = el('input', { class: 'input', value: cleanQuery(raw), enterkeyhint: 'search', onkeydown: (e) => { if (e.key === 'Enter') run(); } });
+    const res = el('div', { class: 'rp-result dict' });
     b.append(el('div', { class: 'grid2' }, q, lang), res);
-    const run = async () => {
+    let token = 0;
+    const run = async (word) => {
+      if (word) q.value = word;
+      const my = ++token, alive = () => my === token && res.isConnected;
+      const query = cleanQuery(q.value);
+      q.value = query;
       loading(res);
-      try {
-        const page = await wiktionary(q.value.trim(), lang.value);
-        res.innerHTML = '';
-        if (!page) {
-          res.append(el('p', {}, `« ${q.value} » n'a pas été trouvé dans le Wiktionnaire.`));
-        } else {
-          const d = parseWiktionary(page.extract || '', lang.value);
-          res.append(el('h2', { class: 'dict-word' }, page.title));
-          for (const sense of d.senses) {
-            res.append(el('div', { class: 'dict-sense' }, el('h4', {}, sense.title), sense.pron ? el('p', { class: 'muted small' }, sense.pron) : null,
-              el('ol', {}, sense.items.map(it => el('li', {}, it)))));
-          }
-          if (d.etym) res.append(el('div', { class: 'dict-etym' }, el('h4', {}, 'Étymologie'), el('p', {}, d.etym)));
-          if (d.synonyms.length) res.append(el('div', {}, el('h4', {}, 'Synonymes'), el('p', {}, d.synonyms.join(' · '))));
-          if (!d.senses.length && !d.etym) res.append(el('p', { class: 'rp-text' }, (page.extract || '').slice(0, 1500)));
-          res.append(el('p', { class: 'muted small' }, 'Source : ', el('a', { href: `https://${lang.value}.wiktionary.org/wiki/${encodeURIComponent(page.title)}`, target: '_blank', rel: 'noopener' }, 'Wiktionnaire'), ' (CC BY-SA).'));
+      if (!query) { res.innerHTML = ''; res.append(el('p', { class: 'muted' }, 'Tapez un mot à chercher.')); return; }
+      let found;
+      try { found = await lookupFr(query, lang.value); }
+      catch { if (alive()) { res.innerHTML = ''; res.append(el('p', { class: 'error' }, 'Recherche impossible : vérifiez la connexion internet.')); } return; }
+      if (!alive()) return;
+      res.innerHTML = '';
+      let entry = found?.entry, wl = found?.lang || lang.value;
+      // Forme fléchie (pluriel, féminin, verbe conjugué…) : on affiche le mot de base.
+      let formNote = null;
+      if (entry?.formOnly && entry.forms.length) {
+        formNote = el('div', { class: 'dict-form' }, el('b', {}, `« ${entry.title} »`), ' : ',
+          ...entry.forms.flatMap((f, i) => [i ? ' ; ' : '', f.note.replace(/\.$/, '') + ' ',
+            el('button', { class: 'linkish', onclick: () => run(f.lemma) }, '→ ' + f.lemma)]));
+        if (entry.formOnly) {
+          try {
+            const base = await lookupFr(entry.forms[0].lemma, wl);
+            if (!alive()) return;
+            if (base?.entry) { entry = base.entry; wl = base.lang; }
+          } catch {}
         }
-        res.append(el('button', { class: 'btn small', onclick: () => lookup.explain(view, q.value, 'word') }, icon('sparkle', 16), ' Demander à l\'IA (sens dans ce contexte)'));
-        res.append(el('button', { class: 'btn small', onclick: () => lookup.speak(q.value, lang.value) }, icon('speak', 16), ' Prononcer'));
-        res.append(el('button', { class: 'btn small', onclick: () => lookup.etymology(view, q.value) }, icon('roots', 16), ' Étymologie'));
-      } catch (e) { res.innerHTML = ''; res.append(el('p', { class: 'error' }, 'Recherche impossible (connexion internet requise).')); }
+      }
+      if (!entry) {
+        res.append(el('p', {}, `« ${query} » n'a pas été trouvé dans le Wiktionnaire.`),
+          el('p', { class: 'muted small' }, 'Vérifiez l\'orthographe, ou cherchez la forme de base (singulier, infinitif).'));
+        res.append(this._etymLinks(query, wl));
+        return;
+      }
+      const title = entry.title;
+      res.append(el('div', { class: 'dict-top' }, el('h2', { class: 'dict-word' }, title),
+        btn('speak', 'Prononcer', () => lookup.speak(title, wl === 'en' ? 'en-US' : 'fr-FR'))));
+      if (wl !== lang.value) res.append(el('p', { class: 'muted small' }, wl === 'en' ? 'Mot anglais (définitions en français).' : 'Mot français.'));
+      if (formNote) res.append(formNote);
+
+      // Définitions
+      const defs = el('section', { class: 'dict-sec' }, el('h3', { class: 'dict-h' }, 'Définitions'));
+      const senses = entry.senses.filter(x => !/^Forme de/i.test(x.title) || entry.formOnly);
+      if (!senses.length) defs.append(el('p', { class: 'muted' }, 'Pas de définition dans le Wiktionnaire.'));
+      for (const sense of senses) {
+        const list = el('ol', {}, sense.items.map((it, i) => el('li', { class: i >= 5 ? 'more' : '' }, it.def, it.ex ? el('div', { class: 'dict-ex' }, it.ex.length > 220 ? it.ex.slice(0, 220) + '…' : it.ex) : null)));
+        const blk = el('div', { class: 'dict-sense' }, el('h4', {}, sense.title), sense.head ? el('p', { class: 'muted small' }, sense.head) : null, list);
+        if (sense.items.length > 5) blk.append(el('button', { class: 'linkish small', onclick: (e) => { list.classList.add('all'); e.target.remove(); } }, `Voir les ${sense.items.length - 5} autres sens`));
+        defs.append(blk);
+      }
+      if (entry.synonyms.length) defs.append(el('div', { class: 'dict-sense' }, el('h4', {}, 'Synonymes'), this._chips(entry.synonyms, run)));
+      res.append(defs);
+
+      // Étymologie
+      const et = el('section', { class: 'dict-sec dict-etym' }, el('h3', { class: 'dict-h' }, 'Étymologie'));
+      if (entry.etym.length) et.append(el('div', { class: 'dict-src' }, el('h4', {}, 'Wiktionnaire'), ...entry.etym.map(t => el('p', {}, t))));
+      const more = el('div', {}, el('div', { class: 'rp-loading small' }, el('div', { class: 'spinner' }), 'Recherche de la filiation détaillée…'));
+      et.append(more);
+      if (entry.family.length) et.append(el('div', { class: 'dict-src' }, el('h4', {}, 'Famille du mot'), this._chips(entry.family, run)));
+      et.append(this._etymLinks(title, wl));
+      et.append(el('div', { class: 'row wrap' },
+        el('button', { class: 'btn small', onclick: () => lookup.explain(view, title, 'etym') }, icon('sparkle', 16), ' Étymologie détaillée (IA)'),
+        el('button', { class: 'btn small', onclick: () => lookup.explain(view, title, 'word') }, icon('sparkle', 16), ' Sens dans ce contexte (IA)')));
+      res.append(et);
+      res.append(el('p', { class: 'muted small' }, 'Sources : ',
+        el('a', { href: `https://fr.wiktionary.org/wiki/${encodeURIComponent(title)}`, target: '_blank', rel: 'noopener' }, 'Wiktionnaire'), ', ',
+        el('a', { href: `https://en.wiktionary.org/wiki/${encodeURIComponent(title)}`, target: '_blank', rel: 'noopener' }, 'Wiktionary'), ' (CC BY-SA).'));
+      if (opts.focus === 'etym') et.scrollIntoView({ block: 'start' });
+
+      // Filiation détaillée et racines (Wiktionary anglais, traduit).
+      let en = null;
+      try { en = await englishEtymology(title, wl); } catch {}
+      if (!alive()) return;
+      if (!en) {
+        more.innerHTML = '';
+        if (!entry.etym.length) more.append(el('p', { class: 'muted' }, 'Pas d\'étymologie dans le Wiktionnaire pour ce mot. Essayez les dictionnaires ci-dessous ou l\'IA.'));
+        more.dataset.done = '1';
+        return;
+      }
+      // Traduction en protégeant les mots étrangers (⟦n⟧) ; si un repère se perd, on garde l'anglais.
+      const tr = async (it) => {
+        if (!it.tmpl) return null;
+        try {
+          const out = (await translateGoogle(it.tmpl, 'fr')).text;
+          const n = (s) => (s.match(/⟦\d+⟧/g) || []).length;
+          return n(out) === n(it.tmpl) ? restore(out, it.terms) : null;
+        } catch { return null; }
+      };
+      const [paras, roots] = await Promise.all([Promise.all(en.paras.map(tr)), Promise.all(en.roots.map(tr))]);
+      if (!alive()) return;
+      more.innerHTML = '';
+      more.dataset.done = '1';
+      const fil = el('div', { class: 'dict-src' }, el('h4', {}, 'Filiation détaillée'),
+        en.paras.length > 1 ? el('p', { class: 'muted small' }, 'Plusieurs origines (mots homonymes) :') : null,
+        ...en.paras.map((p, i) => el('p', {}, en.paras.length > 1 ? `${i + 1}. ` : '', paras[i] || p.text)));
+      if (en.roots.length) {
+        fil.append(el('h4', {}, 'Racines plus anciennes'));
+        en.roots.forEach((r, i) => fil.append(el('p', {}, el('b', {}, `${ROOT_LANG_FR[r.lang] || r.lang} ${r.word}`), ' : ', roots[i] || r.text)));
+      }
+      fil.append(el('details', { class: 'rp-orig' }, el('summary', {}, 'Texte d\'origine (Wiktionary anglais)'),
+        ...en.paras.map(p => el('p', {}, p.text)), ...en.roots.map(r => el('p', {}, `${r.lang} ${r.word}: ${r.text}`))));
+      if (paras.some(x => x)) fil.append(el('p', { class: 'muted small' }, 'Traduit automatiquement de l\'anglais.'));
+      more.append(fil);
     };
     run();
   },
 
-  async etymology(view, raw) {
-    view.hideSelPop?.();
-    const word = raw.trim().split(/\s+/).slice(0, 4).join(' ').replace(/^[^\p{L}]+|[^\p{L}'’-]+$/gu, '');
-    const b = panel(view, 'Étymologie', 'roots');
-    const s = getSettings();
-    const lang = el('select', { class: 'input', onchange: () => { setSetting('dictLang', lang.value); run(); } },
-      [['fr', 'Wiktionnaire français'], ['en', 'Wiktionary (anglais)']].map(([v, l]) => { const o = el('option', {}, l); o.value = v; o.selected = v === s.dictLang; return o; }));
-    const q = el('input', { class: 'input', value: word, onkeydown: (e) => e.key === 'Enter' && run() });
-    const res = el('div', { class: 'rp-result' });
-    b.append(el('div', { class: 'grid2' }, q, lang), res);
-    const run = async () => {
-      loading(res);
-      const w = q.value.trim();
-      try {
-        let l = lang.value, page = await wiktionary(w, l), d = page && parseWiktionary(page.extract || '', l);
-        // Rien dans un Wiktionnaire : on essaie l'autre.
-        if (!d?.etyms.length) {
-          const l2 = l === 'fr' ? 'en' : 'fr';
-          const p2 = await wiktionary(w, l2), d2 = p2 && parseWiktionary(p2.extract || '', l2);
-          if (d2?.etyms.length) { page = p2; d = d2; l = l2; }
-        }
-        res.innerHTML = '';
-        if (!page) res.append(el('p', {}, `« ${w} » n'a pas été trouvé dans le Wiktionnaire.`));
-        else {
-          res.append(el('h2', { class: 'dict-word' }, page.title));
-          if (d.etyms.length) {
-            d.etyms.forEach((t, i) => res.append(el('div', { class: 'dict-etym' },
-              d.etyms.length > 1 ? el('h4', {}, `Origine ${i + 1}`) : null, el('p', {}, t))));
-          } else res.append(el('p', { class: 'muted' }, 'Le Wiktionnaire ne donne pas d\'étymologie pour ce mot.'));
-          res.append(el('p', { class: 'muted small' }, 'Source : ', el('a', { href: `https://${l}.wiktionary.org/wiki/${encodeURIComponent(page.title)}`, target: '_blank', rel: 'noopener' }, l === 'fr' ? 'Wiktionnaire' : 'Wiktionary'), ' (CC BY-SA).'));
-        }
-      } catch (e) { res.innerHTML = ''; res.append(el('p', { class: 'error' }, 'Recherche impossible (connexion internet requise).')); }
-      // Pour aller plus loin : dictionnaires étymologiques de référence et IA.
-      const enc = encodeURIComponent(w.toLowerCase());
-      res.append(el('div', { class: 'row wrap' },
-        el('a', { class: 'btn small', href: `https://www.cnrtl.fr/etymologie/${enc}`, target: '_blank', rel: 'noopener' }, 'CNRTL (français)'),
-        el('a', { class: 'btn small', href: `https://www.etymonline.com/word/${enc}`, target: '_blank', rel: 'noopener' }, 'Etymonline (anglais)')));
-      res.append(el('button', { class: 'btn small', onclick: () => lookup.explain(view, w, 'etym') }, icon('sparkle', 16), ' Étymologie détaillée (IA)'));
-    };
-    run();
+  _chips(words, run) {
+    return el('div', { class: 'chips' }, words.map(w => el('button', { class: 'chip', onclick: () => run(w) }, w)));
   },
+
+  _etymLinks(word, wl) {
+    const enc = encodeURIComponent(word.toLowerCase());
+    const links = wl === 'en'
+      ? [['Etymonline', `https://www.etymonline.com/word/${enc}`]]
+      : [['CNRTL', `https://www.cnrtl.fr/etymologie/${enc}`], ['Littré', `https://www.littre.org/definition/${enc}`], ['Etymonline', `https://www.etymonline.com/word/${enc}`]];
+    return el('div', { class: 'row wrap dict-links' }, el('span', { class: 'muted small' }, 'Aller plus loin :'),
+      links.map(([l, h]) => el('a', { class: 'btn small', href: h, target: '_blank', rel: 'noopener' }, l)));
+  },
+
+  // Ancien bouton « Étymologie » : même volet, ouvert sur l'étymologie.
+  etymology(view, raw) { return this.define(view, raw, { focus: 'etym' }); },
 
   speak(text, lang) {
     const synth = window.speechSynthesis;

@@ -14,6 +14,8 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
+/* Pas de zoom du navigateur sur l'interface au pincement (le document a son propre zoom). */
+body { touch-action: pan-x pan-y; }
 body {
   background: var(--bg); color: var(--text); overflow: hidden;
   font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
@@ -189,7 +191,8 @@ input[type=color] { width: 34px; height: 30px; border: 0; padding: 0; background
 .note-item .sw { width: 10px; height: 10px; border-radius: 3px; margin-top: 4px; flex: none; }
 .note-t { flex: 1; }
 
-.scroller { flex: 1; overflow: auto; background: var(--canvas); position: relative; outline: none; touch-action: pan-x pan-y; overscroll-behavior: contain; }
+/* Au doigt, Folio gère lui-même défilement, pincement et sélection dans le document. */
+.scroller { flex: 1; overflow: auto; background: var(--canvas); position: relative; outline: none; touch-action: none; overscroll-behavior: contain; }
 .pages { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 14px 24px 40vh; width: max-content; min-width: 100%; }
 .pages.spread { display: grid; grid-template-columns: repeat(2, max-content); justify-content: center; align-items: start; }
 .page { position: relative; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.35); flex: none; }
@@ -263,7 +266,19 @@ input[type=color] { width: 34px; height: 30px; border: 0; padding: 0; background
 .dict-word { font-weight: 300; font-size: 26px; margin: 4px 0 8px; letter-spacing: -.5px; }
 .dict-sense h4, .dict-etym h4 { margin: 12px 0 4px; color: var(--accent); font-weight: 600; font-size: 13px; }
 .dict-sense ol { padding-left: 20px; margin: 4px 0; }
-.dict-sense li { margin: 4px 0; }
+.dict-sense li { margin: 6px 0; line-height: 1.45; }
+.dict-sense li.more { display: none; }
+.dict-sense ol.all li.more { display: list-item; }
+.dict-ex { color: var(--muted); font-style: italic; font-size: 13px; margin-top: 2px; }
+.dict-top { display: flex; align-items: center; gap: 6px; }
+.dict-sec { margin-top: 14px; }
+.dict-h { margin: 18px 0 2px; font-size: 16px; font-weight: 500; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.dict-src p { margin: 4px 0 8px; line-height: 1.5; }
+.dict-src h4 { margin: 12px 0 4px; color: var(--accent); font-weight: 600; font-size: 13px; }
+.dict-form { background: var(--surface); border-radius: 12px; padding: 8px 12px; margin: 6px 0; font-size: 14px; }
+.dict-links { margin-top: 12px; }
+.linkish { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.rp-loading.small { font-size: 13px; padding: 6px 0; }
 .card-soft { background: var(--surface); border-radius: 16px; padding: 12px 14px; }
 
 /* Barre d'état */

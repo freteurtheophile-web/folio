@@ -272,7 +272,7 @@ export async function run({ skipNetwork = false } = {}) {
     fire('pointerup', r.left + r.width * 0.7, 'pen', 701); await sleep(100);
     const penSel = getSelection().toString();
     ok('Stylet : glisser sélectionne des mots entiers', penSel.length > 3 && penSel === penSel.trim(), penSel);
-    ok('Stylet : menu Folio avec Définition et Étymologie', !!document.querySelector('.selpop button[title="Étymologie"]') && !!document.querySelector('.selpop button[title="Définition"]'));
+    ok('Stylet : menu Folio avec un seul bouton Définition et étymologie', document.querySelectorAll('.selpop button[title="Définition et étymologie"]').length === 1 && !document.querySelector('.selpop button[title="Étymologie"]'));
     v.clearSel(); an.lastPenAt = 0;
     fire('pointerdown', r.left + r.width / 2, 'touch', 702); await sleep(1200); fire('pointerup', r.left + r.width / 2, 'touch', 702); await sleep(100);
     const word = getSelection().toString();
@@ -294,6 +294,30 @@ export async function run({ skipNetwork = false } = {}) {
     v.fitPage(); await sleep(80); ok('Page entière', v.pages[2].div.offsetHeight <= v.scroller.clientHeight);
     v.toggleSpread(); ok('Deux pages', v.pagesEl.classList.contains('spread')); v.toggleSpread();
     v.rotateView(90); ok('Pivoter l\'affichage', v.rotOf(0) === 90); v.rotateView(-90);
+    v.fitWidth(); await sleep(300);
+    // Zoom ancré : le point visé reste sous le pointeur (molette, pavé tactile, pincement).
+    v.goto(3); await sleep(150);
+    const pgz = v.pages[3], sr = v.scroller.getBoundingClientRect(), r0 = pgz.div.getBoundingClientRect();
+    const px = r0.left + r0.width * 0.3, py = Math.min(sr.bottom - 60, Math.max(sr.top + 60, r0.top + 80));
+    const fx = (px - r0.left) / r0.width, fy = (py - r0.top) / r0.height;
+    const drift = (x = px, y = py) => { const q = pgz.div.getBoundingClientRect(); return Math.hypot(q.left + fx * q.width - x, q.top + fy * q.height - y); };
+    const z0 = v.zoom;
+    for (let i = 0; i < 3; i++) { v.scroller.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, clientX: px, clientY: py, bubbles: true, cancelable: true })); await sleep(80); }
+    ok('Ctrl + molette : zoom avant régulier', v.zoom > z0 * 1.8 && v.zoom < z0 * 2.4, (v.zoom / z0).toFixed(2));
+    ok('Ctrl + molette : point sous le pointeur conservé', drift() < 4, drift().toFixed(1));
+    const z1 = v.zoom;
+    v.scroller.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 5000, clientX: px, clientY: py, bubbles: true, cancelable: true })); await sleep(80);
+    ok('Zoom : impulsion énorme limitée', v.zoom / z1 > 0.7, (v.zoom / z1).toFixed(2));
+    const span = pgz.textLayer.querySelector('span:not(.markedContent)') || pgz.div;
+    const T = (type, id, x, y) => span.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerType: 'touch', pointerId: id, isPrimary: id === 801, button: 0, buttons: type === 'pointerup' ? 0 : 1 }));
+    const z2 = v.zoom, r1 = pgz.div.getBoundingClientRect(), qx = px, qy = py, gx = (qx - r1.left) / r1.width, gy = (qy - r1.top) / r1.height;
+    T('pointerdown', 801, qx - 40, qy); T('pointerdown', 802, qx + 40, qy);
+    for (let i = 1; i <= 5; i++) { T('pointermove', 801, qx - 40 - i * 4, qy + i * 3); T('pointermove', 802, qx + 40 + i * 4, qy + i * 3); await sleep(20); }
+    T('pointerup', 801, qx - 60, qy + 15); T('pointerup', 802, qx + 60, qy + 15); await sleep(120);
+    const q = pgz.div.getBoundingClientRect(), err = Math.hypot(q.left + gx * q.width - qx, q.top + gy * q.height - (qy + 15));
+    ok('Pincement : zoom proportionnel aux doigts', Math.abs(v.zoom / z2 - 1.5) < 0.05, (v.zoom / z2).toFixed(2));
+    ok('Pincement : le document suit les doigts', err < 4, err.toFixed(1));
+    ok('Pincement : pas de sélection parasite', getSelection().isCollapsed);
     v.fitWidth(); await sleep(300);
   });
   await step('Recherche', async () => {
@@ -411,11 +435,22 @@ export async function run({ skipNetwork = false } = {}) {
     ok('IA sans clé : invite à ajouter une clé', v.rpanel.textContent.includes('clé API'));
     st.setSetting('claudeKey', key);
     if (!skipNetwork) {
-      app().lookup.define(v, 'chlorophylle'); await sleep(3500);
-      ok('Dictionnaire (Wiktionnaire)', v.rpanel.textContent.includes('Étymologie') || v.rpanel.textContent.includes('Nom commun'), v.rpanel.textContent.slice(0, 80));
-      app().lookup.etymology(v, 'chlorophylle'); await sleep(3500);
-      ok('Étymologie (Wiktionnaire)', v.rpanel.querySelector('.dict-etym') && /grec|χλωρ/i.test(v.rpanel.textContent), v.rpanel.textContent.slice(0, 120));
-      ok('Étymologie : liens CNRTL / Etymonline', !!v.rpanel.querySelector('a[href*="cnrtl.fr/etymologie/chlorophylle"]') && !!v.rpanel.querySelector('a[href*="etymonline.com"]'));
+      const until = async (f, t = 20000) => { const s0 = Date.now(); while (!f() && Date.now() - s0 < t) await sleep(200); return f(); };
+      app().lookup.define(v, 'chlorophylle');
+      await until(() => v.rpanel.querySelector('[data-done]'));
+      const rp = v.rpanel;
+      ok('Dictionnaire : définitions', rp.querySelectorAll('.dict-sense li').length > 0 && /photosynthèse|verte/i.test(rp.textContent), rp.querySelector('.dict-sense li')?.textContent.slice(0, 60));
+      ok('Dictionnaire : étymologie dans le même volet', !!rp.querySelector('.dict-etym') && /grec/i.test(rp.querySelector('.dict-etym').textContent));
+      ok('Étymologie : filiation détaillée traduite', [...rp.querySelectorAll('.dict-etym h4')].some(h => h.textContent === 'Filiation détaillée') && /χλωρός/.test(rp.textContent));
+      ok('Étymologie : racines plus anciennes', /indo-européen/i.test(rp.textContent));
+      ok('Étymologie : liens CNRTL / Littré / Etymonline', !!rp.querySelector('a[href*="cnrtl.fr/etymologie/chlorophylle"]') && !!rp.querySelector('a[href*="littre.org"]') && !!rp.querySelector('a[href*="etymonline.com"]'));
+      app().lookup.define(v, 'les plantes');
+      await until(() => v.rpanel.querySelector('[data-done]') || /n'a pas été trouvé/.test(v.rpanel.textContent));
+      ok('Dictionnaire : pluriel → mot de base', v.rpanel.querySelector('.dict-word')?.textContent === 'plante' && !!v.rpanel.querySelector('.dict-form'), v.rpanel.querySelector('.dict-word')?.textContent);
+      app().lookup.define(v, '« L’arbre »,');
+      await until(() => v.rpanel.querySelector('[data-done]'));
+      ok('Dictionnaire : élision et ponctuation retirées', v.rpanel.querySelector('.dict-word')?.textContent === 'arbre');
+      ok('Étymologie : mots étrangers non traduits', /latin arbor/.test(v.rpanel.textContent) && !/tonnelle/.test(v.rpanel.textContent));
       app().lookup.translate(v, 'La lumière du soleil'); await sleep(300);
       const sel = v.rpanel.querySelector('select'); sel.value = 'en'; sel.dispatchEvent(new Event('change')); await sleep(2500);
       ok('Traduction (Google)', /sun/i.test(v.rpanel.textContent), v.rpanel.querySelector('.rp-text')?.textContent);
@@ -501,7 +536,8 @@ export async function run({ skipNetwork = false } = {}) {
       closeModals();
     }
     // Organiseur
-    openTool(app(), 'organize', [src]); await sleep(1500);
+    openTool(app(), 'organize', [src]);
+    for (let i = 0; i < 40 && !(lastModal()?.querySelectorAll('.org-card').length >= 5); i++) await sleep(200);
     const om = lastModal();
     ok('Organiseur : miniatures', om?.querySelectorAll('.org-card').length === 5);
     om.querySelector('.org-card [title="Supprimer"]').click(); await sleep(50);
