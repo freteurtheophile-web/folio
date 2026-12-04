@@ -76,7 +76,8 @@ function sectionsOf(doc, langId) {
 
 const LANG_FR = { fr: 'Français', en: 'Anglais' };
 const LANG_EN = { fr: 'French', en: 'English' };
-const POS = /^(Nom|Verbe|Adjectif|Adverbe|Pronom|Préposition|Conjonction|Interjection|Locution|Article|Préfixe|Suffixe|Particule|Onomatopée|Forme de|Symbole|Sigle|Abréviation)/i;
+const POS = /^(Nom|Verbe|Adjectif|Adverbe|Pronom|Préposition|Conjonction|Interjection|Locution|Article|Préfixe|Suffixe|Particule|Onomatopée|Forme d(?:e |['’])|Symbole|Sigle|Abréviation)/i;
+export const FORM = /^Forme d(?:e |['’])/i;
 
 function linkTitles(nodes, max) {
   const out = [];
@@ -90,18 +91,35 @@ function linkTitles(nodes, max) {
   return out;
 }
 
+// Mot de base auquel renvoie une définition (« Relatif à la proprioception ») ou une
+// étymologie (« Dérivé de travail »). Renvoie le titre du premier lien placé après la formule.
+const REL = /^(?:\([^)]*\)\s*)*(?:Relatif|Relative|Qui (?:se )?rapporte|Qui concerne|Qui a (?:trait|rapport)|Propre|Qui appartient|Qui relève|Qui est relatif|Se rapportant|Concernant|Lié|Liée|D['’]une (?:manière|façon)|De (?:manière|façon))(?=[\s,]|$)/i;
+const DERIV = /\b(?:Dérivé|Dérivée|Déverbal|Diminutif) de\b/i;
+function linkAfter(node, text, from, self) {
+  for (const a of node.querySelectorAll('a[href^="/wiki/"]')) {
+    if (a.classList.contains('new')) continue;
+    const t = (a.getAttribute('title') || a.textContent).trim();
+    if (!t || t.includes(':') || t === self || /^-|-$/.test(t)) continue;
+    if (text.indexOf(a.textContent.trim(), from) >= from) return t;
+  }
+  return null;
+}
 // Entrée du Wiktionnaire français pour une langue donnée.
 function readFrEntry(page, lang) {
   const secs = sectionsOf(page.doc, LANG_FR[lang]);
   if (!secs) return null;
   const e = { title: page.title, lang, senses: [], etym: [], forms: [], family: [], synonyms: [] };
+  let relBase = null, relPos = '', etymBase = null;
   for (const s of secs) {
     if (/^Étymologie/.test(s.title)) {
       for (const n of s.nodes) {
         const parts = n.matches('dl') ? [...n.querySelectorAll(':scope > dd')] : n.matches('p, ul') ? [n] : [];
         for (const p of parts) {
           const t = textOf(p);
-          if (t && !/Étymologie manquante|à compléter|Ajouter une étymologie/i.test(t)) e.etym.push(t);
+          if (!t || /Étymologie manquante|à compléter|Ajouter une étymologie/i.test(t)) continue;
+          e.etym.push(t);
+          const m = !etymBase && DERIV.exec(t);
+          if (m) etymBase = linkAfter(p, t, m.index + m[0].length, page.title);
         }
       }
     } else if (POS.test(s.title)) {
@@ -115,7 +133,9 @@ function readFrEntry(page, lang) {
         if (!def) continue;
         const ex = li.querySelector(':scope > ul .example q, :scope > ul .example, :scope > ul > li');
         items.push({ def, ex: ex ? textOf(ex).replace(/\s*—\s*\(.*$/, '') : '' });
-        if (/^Forme de/i.test(s.title)) {
+        const r = !relBase && /^(Adjectif|Adverbe)/i.test(s.title) && REL.exec(def);
+        if (r) { relBase = linkAfter(c, def, r.index + r[0].length, page.title); relPos = /^Adverbe/i.test(s.title) ? 'Adverbe' : 'Adjectif'; }
+        if (FORM.test(s.title) && /\b(pluriel|singulier|féminin|masculin|personne|participe|forme|variante|ortho)/i.test(def)) {
           const a = [...li.querySelectorAll('a[href^="/wiki/"]')].find(x => !x.classList.contains('new') && !(x.getAttribute('title') || '').includes(':'));
           const lemma = a && (a.getAttribute('title') || a.textContent).trim();
           if (lemma && lemma !== page.title && !e.forms.some(f => f.lemma === lemma)) e.forms.push({ lemma, note: def });
@@ -129,12 +149,13 @@ function readFrEntry(page, lang) {
     }
   }
   e.family = e.family.slice(0, 24);
-  e.formOnly = e.senses.length > 0 && e.senses.every(s => /^Forme de/i.test(s.title));
+  e.formOnly = e.senses.length > 0 && e.senses.every(s => FORM.test(s.title));
+  if (!e.formOnly && (relBase || etymBase)) e.base = relBase ? { word: relBase, how: 'rel', pos: relPos } : { word: etymBase, how: 'deriv' };
   return e;
 }
 
 // Cherche le mot (variantes) ; renvoie { page, entry, lang }.
-export async function lookupFr(q, prefLang) {
+export async function lookupFr(q, prefLang, opts = {}) {
   const order = prefLang === 'en' ? ['en', 'fr'] : ['fr', 'en'];
   let firstPage = null;
   for (const c of candidates(q)) {
@@ -146,7 +167,24 @@ export async function lookupFr(q, prefLang) {
       if (entry && (entry.senses.length || entry.etym.length)) return { page, entry, lang: l };
     }
   }
+  // Page introuvable : on essaie les formes de base probables (pluriel, féminin).
+  if (!opts.noGuess) for (const g of guessLemmas(q)) {
+    const r = await lookupFr(g, prefLang, { noGuess: true });
+    if (r?.entry) return { ...r, guessedFrom: q };
+  }
   return firstPage ? { page: firstPage, entry: null, lang: prefLang } : null;
+}
+
+// proprioceptives → proprioceptif, heureuses → heureux, nationaux → national, vertes → vert…
+export function guessLemmas(q) {
+  const w = q.toLowerCase();
+  if (w.includes(' ') || w.length < 4) return [];
+  const out = [];
+  const add = (x) => { if (x && x !== w && x.length > 2 && !out.includes(x)) out.push(x); };
+  const rules = [[/ives?$|ifs$/, 'if'], [/euses?$/, 'eux'], [/rices?$/, 'eur'], [/aux$/, 'al'], [/ales?$/, 'al'],
+    [/elles?$/, 'el'], [/ennes?$/, 'en'], [/ères?$/, 'er'], [/ettes?$/, 'et'], [/ses$/, 's'], [/es$/, 'e'], [/es$/, ''], [/s$/, ''], [/e$/, '']];
+  for (const [re, rep] of rules) if (re.test(w)) add(w.replace(re, rep));
+  return out.slice(0, 5);
 }
 
 // --- Wiktionary anglais : filiation et racines -------------------------------------------------

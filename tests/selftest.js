@@ -451,6 +451,12 @@ export async function run({ skipNetwork = false } = {}) {
       await until(() => v.rpanel.querySelector('[data-done]'));
       ok('Dictionnaire : élision et ponctuation retirées', v.rpanel.querySelector('.dict-word')?.textContent === 'arbre');
       ok('Étymologie : mots étrangers non traduits', /latin arbor/.test(v.rpanel.textContent) && !/tonnelle/.test(v.rpanel.textContent));
+      app().lookup.define(v, 'proprioceptives');
+      await until(() => v.rpanel.querySelector('.dict-base[data-done]') || /n'a pas été trouvé/.test(v.rpanel.textContent));
+      ok('Dictionnaire : « Forme d’adjectif » → proprioceptif', v.rpanel.querySelector('.dict-word')?.textContent === 'proprioceptif', v.rpanel.querySelector('.dict-word')?.textContent);
+      ok('Dictionnaire : mot d’origine (proprioception) avec sens et étymologie', /proprioception/.test(v.rpanel.querySelector('.dict-basenote')?.textContent || '') && /Perception/.test(v.rpanel.querySelector('.dict-base')?.textContent || '') && /Étymologie de « proprioception »/.test(v.rpanel.textContent));
+      const dict = await import('/js/dict.js');
+      ok('Dictionnaire : formes de base devinées', dict.guessLemmas('proprioceptives').includes('proprioceptif') && dict.guessLemmas('heureuses').includes('heureux') && dict.guessLemmas('nationaux').includes('national'));
       app().lookup.translate(v, 'La lumière du soleil'); await sleep(300);
       const sel = v.rpanel.querySelector('select'); sel.value = 'en'; sel.dispatchEvent(new Event('change')); await sleep(2500);
       ok('Traduction (Google)', /sun/i.test(v.rpanel.textContent), v.rpanel.querySelector('.rp-text')?.textContent);

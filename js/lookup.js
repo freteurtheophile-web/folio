@@ -3,7 +3,7 @@
 // Seul le texte sélectionné est envoyé au service choisi, à la demande.
 import { el, icon, btn, toast } from './ui.js';
 import { getSettings, setSetting } from './store.js';
-import { cleanQuery, lookupFr, englishEtymology, restore, ROOT_LANG_FR } from './dict.js';
+import { cleanQuery, lookupFr, englishEtymology, restore, ROOT_LANG_FR, FORM } from './dict.js';
 
 export const LANGS = [
   ['fr', 'Français'], ['en', 'Anglais'], ['es', 'Espagnol'], ['de', 'Allemand'], ['it', 'Italien'],
@@ -181,6 +181,8 @@ export const lookup = {
           } catch {}
         }
       }
+      if (found?.guessedFrom && entry && !formNote)
+        formNote = el('div', { class: 'dict-form' }, el('b', {}, `« ${found.guessedFrom} »`), ` : forme (pluriel, féminin…) de « ${entry.title} ».`);
       if (!entry) {
         res.append(el('p', {}, `« ${query} » n'a pas été trouvé dans le Wiktionnaire.`),
           el('p', { class: 'muted small' }, 'Vérifiez l\'orthographe, ou cherchez la forme de base (singulier, infinitif).'));
@@ -192,10 +194,15 @@ export const lookup = {
         btn('speak', 'Prononcer', () => lookup.speak(title, wl === 'en' ? 'en-US' : 'fr-FR'))));
       if (wl !== lang.value) res.append(el('p', { class: 'muted small' }, wl === 'en' ? 'Mot anglais (définitions en français).' : 'Mot français.'));
       if (formNote) res.append(formNote);
+      const base = entry.base;
+      if (base) res.append(el('div', { class: 'dict-form dict-basenote' },
+        base.how === 'rel' ? `${base.pos} lié au mot ` : 'Dérivé du mot ',
+        el('button', { class: 'linkish', onclick: () => run(base.word) }, base.word),
+        ' (définition et étymologie plus bas).'));
 
       // Définitions
       const defs = el('section', { class: 'dict-sec' }, el('h3', { class: 'dict-h' }, 'Définitions'));
-      const senses = entry.senses.filter(x => !/^Forme de/i.test(x.title) || entry.formOnly);
+      const senses = entry.senses.filter(x => !FORM.test(x.title) || entry.formOnly);
       if (!senses.length) defs.append(el('p', { class: 'muted' }, 'Pas de définition dans le Wiktionnaire.'));
       for (const sense of senses) {
         const list = el('ol', {}, sense.items.map((it, i) => el('li', { class: i >= 5 ? 'more' : '' }, it.def, it.ex ? el('div', { class: 'dict-ex' }, it.ex.length > 220 ? it.ex.slice(0, 220) + '…' : it.ex) : null)));
@@ -206,8 +213,28 @@ export const lookup = {
       if (entry.synonyms.length) defs.append(el('div', { class: 'dict-sense' }, el('h4', {}, 'Synonymes'), this._chips(entry.synonyms, run)));
       res.append(defs);
 
+      // Mot d'origine (« proprioceptif » → « proprioception ») : son sens et son étymologie.
+      if (base) {
+        const bs = el('section', { class: 'dict-sec dict-base' }, el('h3', { class: 'dict-h' }, `Mot d'origine : ${base.word}`),
+          el('div', { class: 'rp-loading small' }, el('div', { class: 'spinner' }), 'Chargement…'));
+        res.append(bs);
+        lookupFr(base.word, wl, { noGuess: true }).catch(() => null).then((b) => {
+          if (!alive()) return;
+          bs.querySelector('.rp-loading')?.remove();
+          const be = b?.entry;
+          if (!be) bs.append(el('p', { class: 'muted' }, 'Pas d\'article pour ce mot.'));
+          else {
+            const items = be.senses.filter(x => !FORM.test(x.title)).flatMap(x => x.items.map(it => ({ pos: x.title, def: it.def })));
+            if (items.length) bs.append(el('h4', {}, items[0].pos), el('ol', {}, items.slice(0, 3).map(it => el('li', {}, it.def))));
+            if (be.etym.length) bs.append(el('h4', {}, `Étymologie de « ${base.word} »`), ...be.etym.slice(0, 2).map(t => el('p', {}, t)));
+          }
+          bs.append(el('button', { class: 'btn small', onclick: () => run(base.word) }, `Tout voir sur « ${base.word} » →`));
+          bs.dataset.done = '1';
+        });
+      }
+
       // Étymologie
-      const et = el('section', { class: 'dict-sec dict-etym' }, el('h3', { class: 'dict-h' }, 'Étymologie'));
+      const et = el('section', { class: 'dict-sec dict-etym' }, el('h3', { class: 'dict-h' }, base ? `Étymologie de « ${title} »` : 'Étymologie'));
       if (entry.etym.length) et.append(el('div', { class: 'dict-src' }, el('h4', {}, 'Wiktionnaire'), ...entry.etym.map(t => el('p', {}, t))));
       const more = el('div', {}, el('div', { class: 'rp-loading small' }, el('div', { class: 'spinner' }), 'Recherche de la filiation détaillée…'));
       et.append(more);
